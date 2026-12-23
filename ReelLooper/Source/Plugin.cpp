@@ -19,7 +19,7 @@ public:
         return {
             std::make_unique<AudioParameterChoice> (id ("revPedal"), "Reverse pedal", StringArray { "Record pedal", "Stop pedal", "Off" }, 1),
             std::make_unique<AudioParameterChoice> (id ("revMode"), "Reverse mode", StringArray { "Toggle (hold to flip)", "Momentary (while held)" }, 0),
-            std::make_unique<AudioParameterInt> (id ("ccA"), "Record CC", 0, 127, 64),
+            std::make_unique<AudioParameterInt> (id ("ccA"), "Record CC", 0, 127, 67),
             std::make_unique<AudioParameterInt> (id ("ccB"), "Stop CC", 0, 127, 65),
             std::make_unique<AudioParameterFloat> (id ("level"), "Loop level", 0.0f, 1.5f, 1.0f),
             std::make_unique<AudioParameterFloat> (id ("feedback"), "Overdub keep", 0.0f, 1.0f, 1.0f) };
