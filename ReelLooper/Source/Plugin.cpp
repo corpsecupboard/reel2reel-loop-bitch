@@ -1,266 +1,549 @@
 #include <juce_audio_utils/juce_audio_utils.h>
+#include <array>
+#include <algorithm>
+#include <cmath>
+
 using namespace juce;
 
-enum State { Empty, Recording, Playing, Overdubbing, Stopped };
-enum Cmd { CmdA = 1, CmdB = 2, CmdClear = 4, CmdReverse = 8 };
+namespace
+{
+enum LoopState { Empty, Recording, Playing, Overdubbing, Stopped };
 
-class Looper : public AudioProcessor {
+enum Command
+{
+    RecordDub = 1 << 0, StopLoop = 1 << 1, ClearLoop = 1 << 2,
+    UndoLoop = 1 << 3, ReverseLoop = 1 << 4, MultiplyLoop = 1 << 5,
+    HalfSpeed = 1 << 6, DoubleSpeed = 1 << 7
+};
+
+constexpr int trackCount = 8;
+constexpr double maxLoopSeconds = 30.0;
+
+const Colour ink       (0xff111115);
+const Colour panel     (0xff202027);
+const Colour pink      (0xffffa9c9);
+const Colour palePink  (0xffffd9e6);
+const Colour mint      (0xffa9d8c9);
+const Colour grey      (0xff918a94);
+
+const char* stateName (int s)
+{
+    switch (s)
+    {
+        case Recording: return "REC";
+        case Playing: return "PLAY";
+        case Overdubbing: return "DUB";
+        case Stopped: return "STOP";
+        default: return "EMPTY";
+    }
+}
+}
+
+class ReelLooper final : public AudioProcessor
+{
 public:
-    AudioProcessorValueTreeState params { *this, nullptr, "P", layout() };
-    std::atomic<int> commands { 0 }, state { Empty };
-    std::atomic<bool> reversed { false };
-    std::atomic<float> position { 0.0f }, seconds { 0.0f };
+    AudioProcessorValueTreeState params { *this, nullptr, "PARAMETERS", createLayout() };
 
-    Looper() : AudioProcessor (BusesProperties().withInput ("In", AudioChannelSet::stereo())
-                                                .withOutput ("Out", AudioChannelSet::stereo())) {}
+    ReelLooper()
+        : AudioProcessor (BusesProperties()
+            .withInput ("Input", AudioChannelSet::stereo(), true)
+            .withOutput ("Output", AudioChannelSet::stereo(), true))
+    {}
 
-    static AudioProcessorValueTreeState::ParameterLayout layout() {
+    static AudioProcessorValueTreeState::ParameterLayout createLayout()
+    {
+        using P = AudioProcessorValueTreeState;
+        std::vector<std::unique_ptr<RangedAudioParameter>> p;
         auto id = [] (const char* s) { return ParameterID { s, 1 }; };
-        return {
-            std::make_unique<AudioParameterChoice> (id ("revPedal"), "Reverse pedal", StringArray { "Record pedal", "Stop pedal", "Off" }, 1),
-            std::make_unique<AudioParameterChoice> (id ("revMode"), "Reverse mode", StringArray { "Toggle (hold to flip)", "Momentary (while held)" }, 0),
-            std::make_unique<AudioParameterInt> (id ("ccA"), "Record CC", 0, 127, 67),
-            std::make_unique<AudioParameterInt> (id ("ccB"), "Stop CC", 0, 127, 65),
-            std::make_unique<AudioParameterFloat> (id ("level"), "Loop level", 0.0f, 1.5f, 1.0f),
-            std::make_unique<AudioParameterFloat> (id ("feedback"), "Overdub keep", 0.0f, 1.0f, 1.0f) };
-    }
-    int value (const char* n) const { return roundToInt (params.getRawParameterValue (n)->load()); }
-
-    void prepareToPlay (double sr, int) override {
-        if (sr != rate) { rate = sr; loop.setSize (2, int (sr * 120)); clear(); }
-        gain.reset (sr, 0.008); dub.reset (sr, 0.008);
-        for (auto& p : pedals) p = {};
-        momentary = false;
-    }
-    void releaseResources() override {}
-    bool isBusesLayoutSupported (const BusesLayout& l) const override {
-        auto out = l.getMainOutputChannelSet();
-        return out == l.getMainInputChannelSet() && (out == AudioChannelSet::mono() || out == AudioChannelSet::stereo());
+        p.push_back (std::make_unique<AudioParameterInt> (id ("recordCC"), "Record / Dub CC", 0, 127, 67));
+        p.push_back (std::make_unique<AudioParameterInt> (id ("stopCC"), "Stop CC", 0, 127, 65));
+        p.push_back (std::make_unique<AudioParameterInt> (id ("reverseCC"), "Reverse CC", 0, 127, 64));
+        p.push_back (std::make_unique<AudioParameterFloat> (id ("feedback"), "Overdub feedback",
+            NormalisableRange<float> (0.0f, 1.0f), 0.96f));
+        p.push_back (std::make_unique<AudioParameterFloat> (id ("wet"), "Loop level",
+            NormalisableRange<float> (0.0f, 1.5f), 1.0f));
+        p.push_back (std::make_unique<AudioParameterFloat> (id ("input"), "Input to loop",
+            NormalisableRange<float> (0.0f, 2.0f), 1.0f));
+        return { p.begin(), p.end() };
     }
 
-    void processBlock (AudioBuffer<float>& audio, MidiBuffer& midi) override {
-        ScopedNoDenormals nd;
-        const int c = commands.exchange (0);
-        if (c & CmdA) tapA();
-        if (c & CmdB) tapB (false);
-        if (c & CmdClear) clear();
-        if (c & CmdReverse) latch = ! latch;
-
-        auto it = midi.begin();
-        const float level = params.getRawParameterValue ("level")->load();
-        const float keep  = params.getRawParameterValue ("feedback")->load();
-        for (int i = 0; i < audio.getNumSamples(); ++i) {
-            for (; it != midi.end() && (*it).samplePosition <= i; ++it) {
-                const auto m = (*it).getMessage();
-                if (! m.isController()) continue;
-                if (m.getControllerNumber() == value ("ccA")) pedal (0, m.getControllerValue());
-                else if (m.getControllerNumber() == value ("ccB")) pedal (1, m.getControllerValue());
-            }
-            for (int n = 0; n < 2; ++n) {
-                auto& p = pedals[n];
-                if (p.down && p.canHold && ! p.held && ++p.time >= int (rate * 0.4)) {
-                    p.held = true;
-                    if (value ("revMode") == 0) latch = ! latch; else momentary = true;
-                }
-            }
-            sinceStop = jmin (sinceStop + 1, 1 << 30);
-
-            const bool rev = latch != momentary;
-            gain.setTargetValue (state == Playing || state == Overdubbing ? 1.0f : 0.0f);
-            dub.setTargetValue (state == Overdubbing ? 1.0f : 0.0f);
-            const float g = gain.getNextValue(), d = dub.getNextValue();
-
-            if (state == Recording) {
-                for (int ch = 0; ch < audio.getNumChannels(); ++ch)
-                    loop.setSample (ch, length, audio.getSample (ch, i));
-                if (++length >= loop.getNumSamples()) finishRecording (Playing);
-            } else if (length > 0 && (state != Stopped || g > 0.0f)) {
-                for (int ch = 0; ch < audio.getNumChannels(); ++ch) {
-                    const float in = audio.getSample (ch, i), old = loop.getSample (ch, pos);
-                    if (d > 0.0f) loop.setSample (ch, pos, old * (1.0f - d * (1.0f - keep)) + in * d);
-                    audio.setSample (ch, i, in + old * g * level);
-                }
-                pos = (pos + (rev ? length - 1 : 1)) % length;
-            }
+    void prepareToPlay (double sampleRate, int) override
+    {
+        sampleRateHz = sampleRate;
+        const int capacity = jmax (1, (int) std::ceil (sampleRateHz * maxLoopSeconds));
+        for (auto& t : tracks)
+        {
+            t.audio.setSize (2, capacity, false, true, true);
+            t.audio.clear();
+            t.length.store (0);
+            t.position.store (0);
+            t.state.store (Empty);
+            t.speed.store (1.0f);
+            t.reverse.store (false);
+            t.mute.store (false);
+            t.solo.store (false);
         }
-        reversed = latch != momentary;
-        position = length > 0 && state != Recording ? float (pos) / float (length) : 0.0f;
-        seconds = float (length / rate);
+        undoBuffer.setSize (2, capacity, false, true, true);
+        undoBuffer.clear();
+        undoTrack = -1;
+        undoLength = 0;
+        undoValid = false;
+        pedalDown.fill (false);
+    }
+
+    void releaseResources() override {}
+
+    bool isBusesLayoutSupported (const BusesLayout& layouts) const override
+    {
+        const auto in = layouts.getMainInputChannelSet();
+        const auto out = layouts.getMainOutputChannelSet();
+        return in == out && (out == AudioChannelSet::mono() || out == AudioChannelSet::stereo());
+    }
+
+    void processBlock (AudioBuffer<float>& buffer, MidiBuffer& midi) override
+    {
+        ScopedNoDenormals noDenormals;
+        const int commandBits = commands.exchange (0, std::memory_order_acq_rel);
+        applyCommands (commandBits);
+
+        const float feedback = params.getRawParameterValue ("feedback")->load();
+        const float wet = params.getRawParameterValue ("wet")->load();
+        const float inputGain = params.getRawParameterValue ("input")->load();
+        const int recordCC = (int) params.getRawParameterValue ("recordCC")->load();
+        const int stopCC = (int) params.getRawParameterValue ("stopCC")->load();
+        const int reverseCC = (int) params.getRawParameterValue ("reverseCC")->load();
+
+        auto midiIt = midi.begin();
+        const int numChannels = buffer.getNumChannels();
+        const int numSamples = buffer.getNumSamples();
+
+        bool anySolo = false;
+        for (const auto& t : tracks)
+            anySolo = anySolo || t.solo.load (std::memory_order_relaxed);
+
+        for (int i = 0; i < numSamples; ++i)
+        {
+            for (; midiIt != midi.end() && (*midiIt).samplePosition <= i; ++midiIt)
+            {
+                const auto msg = (*midiIt).getMessage();
+                if (! msg.isController())
+                    continue;
+
+                const int cc = msg.getControllerNumber();
+                const bool down = msg.getControllerValue() >= 64;
+                if (cc == recordCC)
+                {
+                    if (down && ! pedalDown[0]) commands.fetch_or (RecordDub);
+                    pedalDown[0] = down;
+                }
+                else if (cc == stopCC)
+                {
+                    if (down && ! pedalDown[1]) commands.fetch_or (StopLoop);
+                    pedalDown[1] = down;
+                }
+                else if (cc == reverseCC)
+                {
+                    if (down && ! pedalDown[2]) commands.fetch_or (ReverseLoop);
+                    pedalDown[2] = down;
+                }
+            }
+
+            const float inL = buffer.getSample (0, i) * inputGain;
+            const float inR = numChannels > 1 ? buffer.getSample (1, i) * inputGain : inL;
+            float sumL = 0.0f, sumR = 0.0f;
+
+            for (int ti = 0; ti < trackCount; ++ti)
+            {
+                auto& t = tracks[(size_t) ti];
+                const int s = t.state.load (std::memory_order_relaxed);
+                int len = t.length.load (std::memory_order_relaxed);
+
+                if (s == Recording)
+                {
+                    if (len < t.audio.getNumSamples())
+                    {
+                        t.audio.setSample (0, len, inL);
+                        t.audio.setSample (1, len, inR);
+                        ++len;
+                        t.length.store (len, std::memory_order_relaxed);
+                        t.position.store (len, std::memory_order_relaxed);
+                    }
+                    if (len >= t.audio.getNumSamples())
+                    {
+                        t.state.store (Playing, std::memory_order_relaxed);
+                        t.position.store (0, std::memory_order_relaxed);
+                    }
+                    continue;
+                }
+
+                if ((s != Playing && s != Overdubbing) || len <= 0)
+                    continue;
+
+                if (t.mute.load (std::memory_order_relaxed)
+                    || (anySolo && ! t.solo.load (std::memory_order_relaxed)))
+                {
+                    advancePosition (t, len);
+                    continue;
+                }
+
+                const double p = t.playPosition;
+                const int p0 = jlimit (0, len - 1, (int) p);
+                const int p1 = (p0 + 1) % len;
+                const float frac = (float) (p - p0);
+                const float oldL = t.audio.getSample (0, p0) * (1.0f - frac)
+                                 + t.audio.getSample (0, p1) * frac;
+                const float oldR = t.audio.getSample (1, p0) * (1.0f - frac)
+                                 + t.audio.getSample (1, p1) * frac;
+
+                if (s == Overdubbing && ti == selectedTrack.load())
+                {
+                    t.audio.setSample (0, p0, oldL * feedback + inL);
+                    t.audio.setSample (1, p0, oldR * feedback + inR);
+                }
+
+                const float trackGain = t.gain.load (std::memory_order_relaxed) * wet;
+                sumL += oldL * trackGain;
+                sumR += oldR * trackGain;
+                advancePosition (t, len);
+            }
+
+            buffer.setSample (0, i, buffer.getSample (0, i) + sumL);
+            if (numChannels > 1)
+                buffer.setSample (1, i, buffer.getSample (1, i) + sumR);
+        }
         midi.clear();
     }
 
+    void queue (int command) { commands.fetch_or (command, std::memory_order_release); }
+    void select (int index) { selectedTrack.store (jlimit (0, trackCount - 1, index)); }
+    int getSelected() const { return selectedTrack.load(); }
+    int getTrackState (int i) const { return tracks[(size_t) i].state.load(); }
+    int getTrackLength (int i) const { return tracks[(size_t) i].length.load(); }
+    float getTrackPosition (int i) const
+    {
+        const auto& t = tracks[(size_t) i];
+        const int len = t.length.load();
+        return len > 0 ? (float) t.position.load() / (float) len : 0.0f;
+    }
+    void toggleMute (int i) { tracks[(size_t) i].mute.store (! tracks[(size_t) i].mute.load()); }
+    void toggleSolo (int i) { tracks[(size_t) i].solo.store (! tracks[(size_t) i].solo.load()); }
+    bool isMuted (int i) const { return tracks[(size_t) i].mute.load(); }
+    bool isSolo (int i) const { return tracks[(size_t) i].solo.load(); }
+
     AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
-    const String getName() const override { return "Reel Looper"; }
+    const String getName() const override { return "Shadow Cabinet Loop Engine"; }
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
-    double getTailLengthSeconds() const override { return 0; }
+    bool isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override { return maxLoopSeconds; }
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
     void setCurrentProgram (int) override {}
     const String getProgramName (int) override { return {}; }
     void changeProgramName (int, const String&) override {}
-    void getStateInformation (MemoryBlock& mb) override {
-        if (auto xml = params.copyState().createXml()) copyXmlToBinary (*xml, mb);
+
+    void getStateInformation (MemoryBlock& dest) override
+    {
+        auto state = params.copyState();
+        for (int i = 0; i < trackCount; ++i)
+        {
+            auto child = ValueTree ("TRACK");
+            child.setProperty ("index", i, nullptr);
+            child.setProperty ("mute", tracks[(size_t) i].mute.load(), nullptr);
+            child.setProperty ("solo", tracks[(size_t) i].solo.load(), nullptr);
+            child.setProperty ("gain", tracks[(size_t) i].gain.load(), nullptr);
+            state.appendChild (child, nullptr);
+        }
+        if (auto xml = state.createXml())
+            copyXmlToBinary (*xml, dest);
     }
-    void setStateInformation (const void* data, int size) override {
-        if (auto xml = getXmlFromBinary (data, size)) params.replaceState (ValueTree::fromXml (*xml));
+
+    void setStateInformation (const void* data, int size) override
+    {
+        if (auto xml = getXmlFromBinary (data, size))
+        {
+            auto restored = ValueTree::fromXml (*xml);
+            if (restored.isValid())
+            {
+                params.replaceState (restored);
+                for (int i = 0; i < restored.getNumChildren(); ++i)
+                {
+                    auto child = restored.getChild (i);
+                    if (child.hasType ("TRACK"))
+                    {
+                        const int index = (int) child.getProperty ("index", -1);
+                        if (isPositiveAndBelow (index, trackCount))
+                        {
+                            tracks[(size_t) index].mute.store ((bool) child.getProperty ("mute", false));
+                            tracks[(size_t) index].solo.store ((bool) child.getProperty ("solo", false));
+                            tracks[(size_t) index].gain.store ((float) child.getProperty ("gain", 1.0f));
+                        }
+                    }
+                }
+            }
+        }
     }
 
 private:
-    struct Pedal { bool down = false, canHold = false, held = false; int time = 0; };
-    Pedal pedals[2];
-    AudioBuffer<float> loop;
-    SmoothedValue<float> gain, dub;
-    double rate = 0;
-    int length = 0, pos = 0, sinceStop = 1 << 30;
-    bool latch = false, momentary = false;
+    struct Track
+    {
+        AudioBuffer<float> audio;
+        std::atomic<int> state { Empty }, length { 0 }, position { 0 };
+        std::atomic<float> gain { 1.0f }, speed { 1.0f };
+        std::atomic<bool> reverse { false }, mute { false }, solo { false };
+        double playPosition = 0.0;
+    };
 
-    void pedal (int n, int v) {
-        auto& p = pedals[n];
-        if (! p.down && v >= 64) {
-            p = { true, value ("revPedal") == n, false, 0 };
-            if (! p.canHold) tap (n);            // instant when no hold function
-        } else if (p.down && v < 50) {           // hysteresis for half-pedalling
-            if (p.canHold && ! p.held) tap (n);  // short press fires on release
-            if (p.held) momentary = false;
-            p.down = false;
+    std::array<Track, trackCount> tracks;
+    AudioBuffer<float> undoBuffer;
+    std::atomic<int> commands { 0 }, selectedTrack { 0 };
+    std::array<bool, 3> pedalDown { false, false, false };
+    double sampleRateHz = 44100.0;
+    int undoTrack = -1, undoLength = 0;
+    bool undoValid = false;
+
+    void advancePosition (Track& t, int len)
+    {
+        const double step = jlimit (0.25, 4.0, (double) t.speed.load());
+        t.playPosition += t.reverse.load() ? -step : step;
+        while (t.playPosition >= len) t.playPosition -= len;
+        while (t.playPosition < 0.0) t.playPosition += len;
+        t.position.store ((int) t.playPosition, std::memory_order_relaxed);
+    }
+
+    void applyCommands (int bits)
+    {
+        auto& t = tracks[(size_t) selectedTrack.load()];
+        if (bits & RecordDub)
+        {
+            const int s = t.state.load();
+            if (s == Empty)
+            {
+                t.audio.clear();
+                t.length.store (0);
+                t.playPosition = 0.0;
+                t.state.store (Recording);
+            }
+            else if (s == Recording)
+                t.state.store (Playing);
+            else if (s == Playing || s == Stopped)
+            {
+                const int len = t.length.load();
+                if (len > 0 && undoBuffer.getNumSamples() >= len)
+                {
+                    undoBuffer.copyFrom (0, 0, t.audio, 0, 0, len);
+                    undoBuffer.copyFrom (1, 0, t.audio, 1, 0, len);
+                    undoTrack = selectedTrack.load();
+                    undoLength = len;
+                    undoValid = true;
+                }
+                t.state.store (Overdubbing);
+            }
+            else if (s == Overdubbing)
+                t.state.store (Playing);
         }
+
+        if (bits & StopLoop)
+        {
+            if (t.state.load() == Recording)
+                t.state.store (t.length.load() > 0 ? Playing : Empty);
+            else if (t.state.load() != Empty)
+                t.state.store (Stopped);
+        }
+
+        if (bits & ClearLoop)
+        {
+            t.audio.clear();
+            t.length.store (0);
+            t.position.store (0);
+            t.playPosition = 0.0;
+            t.state.store (Empty);
+            if (undoTrack == selectedTrack.load()) undoValid = false;
+        }
+
+        if ((bits & UndoLoop) && undoValid && undoTrack == selectedTrack.load())
+        {
+            const int len = jmin (undoLength, t.audio.getNumSamples());
+            t.audio.copyFrom (0, 0, undoBuffer, 0, 0, len);
+            t.audio.copyFrom (1, 0, undoBuffer, 1, 0, len);
+            t.length.store (len);
+            t.state.store (Playing);
+            undoValid = false;
+        }
+
+        if (bits & ReverseLoop)
+            t.reverse.store (! t.reverse.load());
+
+        if (bits & MultiplyLoop)
+        {
+            const int len = t.length.load();
+            if (len > 0 && len * 2 <= t.audio.getNumSamples())
+            {
+                t.audio.copyFrom (0, len, t.audio, 0, 0, len);
+                t.audio.copyFrom (1, len, t.audio, 1, 0, len);
+                t.length.store (len * 2);
+            }
+        }
+
+        if (bits & HalfSpeed) t.speed.store (0.5f);
+        if (bits & DoubleSpeed) t.speed.store (2.0f);
     }
-    void tap (int n) { if (n == 0) tapA(); else tapB (true); }
-    void tapA() {
-        if (state == Empty) { length = 0; state = Recording; }
-        else if (state == Recording) finishRecording (Playing);
-        else if (state == Playing) state = Overdubbing;
-        else if (state == Overdubbing) state = Playing;
-        else { pos = (latch != momentary) ? length - 1 : 0; state = Playing; }
-    }
-    void tapB (bool fromPedal) {
-        const bool twice = fromPedal && sinceStop < int (rate * 0.5);
-        sinceStop = 0;
-        if (twice) clear();
-        else if (state == Recording) finishRecording (Stopped);
-        else if (state == Stopped) { pos = (latch != momentary) ? length - 1 : 0; state = Playing; }
-        else if (state != Empty) state = Stopped;
-    }
-    void finishRecording (State next) {
-        const int fade = jmin (int (rate * 0.005), length / 2);
-        loop.applyGainRamp (0, fade, 0.0f, 1.0f);
-        loop.applyGainRamp (length - fade, fade, 1.0f, 0.0f);
-        pos = (latch != momentary) && length > 0 ? length - 1 : 0;
-        state = length > 0 ? next : Empty;
-    }
-    void clear() { length = pos = 0; latch = momentary = false; state = Empty; }
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ReelLooper)
 };
 
-const Colour mint (0xff8fbcae), ivory (0xffeee6cc), oxblood (0xff7a1f1f), bakelite (0xff231a16), chrome (0xffc9ced1);
-
-struct Fifties : LookAndFeel_V4 {
-    Fifties() {
-        setColour (TextButton::buttonColourId, ivory);
-        setColour (TextButton::textColourOffId, bakelite);
-        setColour (ComboBox::backgroundColourId, bakelite);
-        setColour (ComboBox::textColourId, ivory);
-        setColour (PopupMenu::backgroundColourId, bakelite);
-        setColour (Slider::textBoxTextColourId, bakelite);
+class LoopLookAndFeel final : public LookAndFeel_V4
+{
+public:
+    LoopLookAndFeel()
+    {
+        setColour (TextButton::buttonColourId, panel);
+        setColour (TextButton::textColourOffId, palePink);
+        setColour (TextButton::textColourOnId, ink);
+        setColour (Slider::rotarySliderFillColourId, pink);
+        setColour (Slider::rotarySliderOutlineColourId, grey);
+        setColour (Slider::thumbColourId, palePink);
+        setColour (Slider::textBoxTextColourId, palePink);
+        setColour (Slider::textBoxBackgroundColourId, panel);
         setColour (Slider::textBoxOutlineColourId, Colours::transparentBlack);
     }
-    void drawRotarySlider (Graphics& g, int x, int y, int w, int h, float v, float a0, float a1, Slider&) override {
-        auto r = Rectangle<int> (x, y, w, h).toFloat().withSizeKeepingCentre (jmin (w, h) - 6.f, jmin (w, h) - 6.f);
-        g.setColour (chrome); g.fillEllipse (r);
-        g.setColour (bakelite); g.fillEllipse (r.reduced (5));
-        Path p; p.addRoundedRectangle (-2.f, -r.getWidth() / 2 + 7, 4.f, r.getWidth() / 3, 2.f);
-        g.setColour (ivory);
-        g.fillPath (p, AffineTransform::rotation (a0 + v * (a1 - a0)).translated (r.getCentreX(), r.getCentreY()));
-    }
 };
 
-class Editor : public AudioProcessorEditor, Timer {
+class LoopEditor final : public AudioProcessorEditor, private Timer
+{
 public:
-    Editor (Looper& l) : AudioProcessorEditor (l), proc (l) {
+    explicit LoopEditor (ReelLooper& p) : AudioProcessorEditor (p), proc (p)
+    {
         setLookAndFeel (&look);
-        const char* names[] = { "Record / Dub", "Stop / Play", "Reverse", "Erase" };
-        const int cmds[] = { CmdA, CmdB, CmdReverse, CmdClear };
-        for (int i = 0; i < 4; ++i) {
-            auto& b = buttons[i]; b.setButtonText (names[i]); addAndMakeVisible (b);
-            b.onClick = [this, c = cmds[i]] { proc.commands.fetch_or (c); };
+        setSize (760, 590);
+
+        title.setText ("SHADOW CABINET", dontSendNotification);
+        title.setFont (FontOptions ("Arial", 25.0f, Font::bold));
+        title.setColour (Label::textColourId, pink);
+        addAndMakeVisible (title);
+
+        subtitle.setText ("LOOP ENGINE  /  EIGHT-TRACK PERFORMANCE RECORDER", dontSendNotification);
+        subtitle.setFont (FontOptions ("Arial", 10.0f, Font::bold));
+        subtitle.setColour (Label::textColourId, grey);
+        addAndMakeVisible (subtitle);
+
+        const char* names[] = { "REC / DUB", "STOP", "UNDO", "CLEAR", "REVERSE", "×2", "½ SPEED" };
+        const int cmds[] = { RecordDub, StopLoop, UndoLoop, ClearLoop, ReverseLoop, MultiplyLoop, HalfSpeed };
+        for (int i = 0; i < 7; ++i)
+        {
+            transport[(size_t) i].setButtonText (names[i]);
+            transport[(size_t) i].onClick = [this, c = cmds[i]] { proc.queue (c); };
+            addAndMakeVisible (transport[(size_t) i]);
         }
-        const char* boxIds[] = { "revPedal", "revMode" };
-        for (int i = 0; i < 2; ++i) {
-            auto* p = dynamic_cast<AudioParameterChoice*> (l.params.getParameter (boxIds[i]));
-            boxes[i].addItemList (p->choices, 1); addAndMakeVisible (boxes[i]);
-            boxAtt[i] = std::make_unique<AudioProcessorValueTreeState::ComboBoxAttachment> (l.params, boxIds[i], boxes[i]);
+        transport[5].onClick = [this] { proc.queue (DoubleSpeed); };
+
+        for (int i = 0; i < trackCount; ++i)
+        {
+            auto& row = rows[(size_t) i];
+            row.select.setButtonText ("TRACK " + String (i + 1));
+            row.select.onClick = [this, i] { proc.select (i); };
+            row.mute.setButtonText ("M");
+            row.mute.onClick = [this, i] { proc.toggleMute (i); };
+            row.solo.setButtonText ("S");
+            row.solo.onClick = [this, i] { proc.toggleSolo (i); };
+            addAndMakeVisible (row.select);
+            addAndMakeVisible (row.mute);
+            addAndMakeVisible (row.solo);
         }
-        const char* ids[] = { "level", "feedback", "ccA", "ccB" };
-        for (int i = 0; i < 4; ++i) {
-            auto& s = knobs[i];
-            s.setSliderStyle (Slider::RotaryVerticalDrag);
-            s.setTextBoxStyle (Slider::TextBoxBelow, false, 60, 18);
-            addAndMakeVisible (s);
-            knobAtt[i] = std::make_unique<AudioProcessorValueTreeState::SliderAttachment> (l.params, ids[i], s);
-        }
-        setSize (640, 470);
-        startTimerHz (30);
+
+        addAndMakeVisible (feedback);
+        addAndMakeVisible (wet);
+        feedback.setSliderStyle (Slider::RotaryHorizontalVerticalDrag);
+        wet.setSliderStyle (Slider::RotaryHorizontalVerticalDrag);
+        feedback.setTextBoxStyle (Slider::TextBoxBelow, false, 62, 18);
+        wet.setTextBoxStyle (Slider::TextBoxBelow, false, 62, 18);
+        feedbackAttachment = std::make_unique<AudioProcessorValueTreeState::SliderAttachment> (proc.params, "feedback", feedback);
+        wetAttachment = std::make_unique<AudioProcessorValueTreeState::SliderAttachment> (proc.params, "wet", wet);
+
+        startTimerHz (20);
     }
-    ~Editor() override { setLookAndFeel (nullptr); }
 
-    void paint (Graphics& g) override {
-        g.fillAll (chrome);
-        g.setColour (mint); g.fillRoundedRectangle (getLocalBounds().toFloat().reduced (10), 26);
-        g.setColour (bakelite);
-        g.setFont (FontOptions ("Georgia", 34, Font::bold | Font::italic));
-        g.drawText ("Reel Looper", 30, 18, 300, 40, Justification::left);
+    ~LoopEditor() override { setLookAndFeel (nullptr); }
 
-        const int s = proc.state;
-        const char* text[] = { "Ready", "Recording", "Playing", "Overdubbing", "Stopped" };
-        g.setFont (FontOptions ("Georgia", 17, Font::plain));
-        g.drawText (String (text[s]) + (proc.reversed ? ", reversed" : "") + "  " + String (proc.seconds.load(), 1) + " s",
-                    270, 26, 300, 24, Justification::right);
-        g.setColour (s == Recording || s == Overdubbing ? Colours::red : oxblood);
-        g.fillEllipse (585, 27, 22, 22);
+    void paint (Graphics& g) override
+    {
+        g.fillAll (ink);
+        auto bounds = getLocalBounds().toFloat().reduced (12.0f);
+        g.setColour (panel);
+        g.fillRoundedRectangle (bounds, 14.0f);
+        g.setColour (pink.withAlpha (0.65f));
+        g.drawRoundedRectangle (bounds, 14.0f, 1.2f);
+        g.setColour (pink);
+        g.fillRoundedRectangle (Rectangle<float> (18, 80, 724, 1.5f), 1.0f);
 
-        for (int i = 0; i < 2; ++i) {                        // tape reels
-            const Point<float> c (i == 0 ? 200.f : 440.f, 150.f);
-            g.setColour (bakelite); g.fillEllipse (Rectangle<float> (164, 164).withCentre (c));
-            g.setColour (chrome);   g.fillEllipse (Rectangle<float> (140, 140).withCentre (c));
-            g.setColour (bakelite);
-            for (int k = 0; k < 3; ++k) {
-                const float a = angle + k * MathConstants<float>::twoPi / 3;
-                g.fillEllipse (Rectangle<float> (42, 42).withCentre (c.getPointOnCircumference (41, a)));
-            }
-            g.setColour (oxblood); g.fillEllipse (Rectangle<float> (30, 30).withCentre (c));
-        }
-        g.setColour (bakelite); g.drawLine (200, 232, 440, 232, 4);
-        g.setColour (oxblood);  g.fillRect (200.f + 236.f * proc.position.load(), 224.f, 4.f, 16.f);
+        g.setColour (grey);
+        g.setFont (FontOptions ("Arial", 10.0f, Font::bold));
+        g.drawText ("TRACK / STATE", 34, 93, 190, 18, Justification::left);
+        g.drawText ("POSITION", 258, 93, 100, 18, Justification::left);
+        g.drawText ("MUTE", 622, 93, 45, 18, Justification::centred);
+        g.drawText ("SOLO", 682, 93, 45, 18, Justification::centred);
 
-        g.setColour (bakelite); g.setFont (FontOptions ("Georgia", 14, Font::plain));
-        const char* labels[] = { "Loop level", "Overdub keep", "Record CC", "Stop CC" };
-        for (int i = 0; i < 4; ++i) g.drawText (labels[i], 40 + i * 145, 357, 125, 18, Justification::centred);
-        g.drawText ("Hold for reverse on", 40, 252, 270, 18, Justification::left);
-        g.drawText ("Reverse behaviour", 330, 252, 270, 18, Justification::left);
+        g.setColour (grey);
+        g.drawText ("OVERDUB FEEDBACK", 44, 493, 150, 16, Justification::centred);
+        g.drawText ("LOOP LEVEL", 235, 493, 150, 16, Justification::centred);
+        g.setColour (mint);
+        g.setFont (FontOptions ("Arial", 10.0f));
+        g.drawText ("MIDI: Record CC 67   /   Stop CC 65   /   Reverse CC 64",
+                    410, 520, 315, 16, Justification::right);
+        g.setColour (grey);
+        g.drawText ("30s MAX PER TRACK  •  SESSION AUDIO IS NOT YET PERSISTED IN PROJECT STATE",
+                    34, 558, 690, 16, Justification::centred);
     }
-    void resized() override {
-        boxes[0].setBounds (40, 272, 270, 26); boxes[1].setBounds (330, 272, 270, 26);
-        for (int i = 0; i < 4; ++i) {
-            buttons[i].setBounds (40 + i * 141, 310, 137, 38);
-            knobs[i].setBounds (40 + i * 145, 376, 125, 76);
+
+    void resized() override
+    {
+        title.setBounds (32, 20, 400, 34);
+        subtitle.setBounds (34, 54, 500, 18);
+
+        for (int i = 0; i < 7; ++i)
+            transport[(size_t) i].setBounds (28 + i * 101, 116, 94, 34);
+
+        for (int i = 0; i < trackCount; ++i)
+        {
+            const int y = 166 + i * 37;
+            auto& row = rows[(size_t) i];
+            row.select.setBounds (34, y, 170, 28);
+            row.mute.setBounds (620, y, 42, 28);
+            row.solo.setBounds (678, y, 42, 28);
         }
+
+        feedback.setBounds (65, 505, 105, 72);
+        wet.setBounds (255, 505, 105, 72);
     }
+
 private:
-    void timerCallback() override {
-        const int s = proc.state;
-        if (s == Recording || s == Playing || s == Overdubbing) angle += proc.reversed ? -0.12f : 0.12f;
+    struct TrackRow { TextButton select, mute, solo; };
+    void timerCallback() override
+    {
+        for (int i = 0; i < trackCount; ++i)
+        {
+            auto& row = rows[(size_t) i];
+            const int s = proc.getTrackState (i);
+            row.select.setButtonText ("TRACK " + String (i + 1) + "    " + stateName (s));
+            row.select.setColour (TextButton::buttonColourId,
+                proc.getSelected() == i ? pink : panel);
+            row.select.setColour (TextButton::textColourOffId,
+                proc.getSelected() == i ? ink : palePink);
+            row.mute.setColour (TextButton::buttonColourId, proc.isMuted (i) ? pink : panel);
+            row.solo.setColour (TextButton::buttonColourId, proc.isSolo (i) ? mint : panel);
+        }
         repaint();
     }
-    Looper& proc;
-    Fifties look;
-    TextButton buttons[4];
-    ComboBox boxes[2];
-    Slider knobs[4];
-    std::unique_ptr<AudioProcessorValueTreeState::ComboBoxAttachment> boxAtt[2];
-    std::unique_ptr<AudioProcessorValueTreeState::SliderAttachment> knobAtt[4];
-    float angle = 0;
+
+    ReelLooper& proc;
+    LoopLookAndFeel look;
+    Label title, subtitle;
+    std::array<TextButton, 7> transport;
+    std::array<TrackRow, trackCount> rows;
+    Slider feedback, wet;
+    std::unique_ptr<AudioProcessorValueTreeState::SliderAttachment> feedbackAttachment, wetAttachment;
 };
 
-AudioProcessorEditor* Looper::createEditor() { return new Editor (*this); }
-AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new Looper(); }
+AudioProcessorEditor* ReelLooper::createEditor() { return new LoopEditor (*this); }
+AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new ReelLooper(); }
