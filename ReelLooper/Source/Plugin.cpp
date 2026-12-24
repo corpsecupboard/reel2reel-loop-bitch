@@ -428,15 +428,14 @@ public:
         subtitle.setColour (Label::textColourId, grey);
         addAndMakeVisible (subtitle);
 
-        const char* names[] = { "REC / DUB", "STOP", "UNDO", "CLEAR", "REVERSE", "×2", "½ SPEED" };
-        const int cmds[] = { RecordDub, StopLoop, UndoLoop, ClearLoop, ReverseLoop, MultiplyLoop, HalfSpeed };
-        for (int i = 0; i < 7; ++i)
+        const char* names[] = { "REC / DUB", "STOP", "UNDO", "CLEAR", "REVERSE", "MULTIPLY", "½ SPEED", "2× SPEED" };
+        const int cmds[] = { RecordDub, StopLoop, UndoLoop, ClearLoop, ReverseLoop, MultiplyLoop, HalfSpeed, DoubleSpeed };
+        for (int i = 0; i < 8; ++i)
         {
             transport[(size_t) i].setButtonText (names[i]);
             transport[(size_t) i].onClick = [this, c = cmds[i]] { proc.queue (c); };
             addAndMakeVisible (transport[(size_t) i]);
         }
-        transport[5].onClick = [this] { proc.queue (DoubleSpeed); };
 
         for (int i = 0; i < trackCount; ++i)
         {
@@ -502,7 +501,7 @@ public:
         subtitle.setBounds (34, 54, 500, 18);
 
         for (int i = 0; i < 7; ++i)
-            transport[(size_t) i].setBounds (28 + i * 101, 116, 94, 34);
+            transport[(size_t) i].setBounds (27 + i * 89, 116, 84, 34);
 
         for (int i = 0; i < trackCount; ++i)
         {
