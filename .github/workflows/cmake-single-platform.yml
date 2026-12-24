@@ -1,5 +1,8 @@
-name: build
-on: [push, workflow_dispatch]
+name: Build Shadow Cabinet Loop Engine
+on:
+  push:
+    branches: [ "**" ]
+  workflow_dispatch:
 jobs:
   windows:
     runs-on: windows-latest
@@ -9,6 +12,6 @@ jobs:
       - run: cmake --build build --config Release --parallel
       - uses: actions/upload-artifact@v6
         with:
-          name: ReelLooper-Windows
-          path: build/ReelLooper_artefacts/Release/
+          name: ShadowCabinet-LoopEngine-Windows-x64
+          path: build/ReelLooper_artefacts/Release/VST3/
           if-no-files-found: error
