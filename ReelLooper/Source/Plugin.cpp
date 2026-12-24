@@ -419,12 +419,12 @@ public:
         setSize (760, 590);
 
         title.setText ("SHADOW CABINET", dontSendNotification);
-        title.setFont (FontOptions ("Arial", 25.0f, Font::bold));
+        title.setFont (FontOptions (25.0f, Font::bold));
         title.setColour (Label::textColourId, pink);
         addAndMakeVisible (title);
 
         subtitle.setText ("LOOP ENGINE  /  EIGHT-TRACK PERFORMANCE RECORDER", dontSendNotification);
-        subtitle.setFont (FontOptions ("Arial", 10.0f, Font::bold));
+        subtitle.setFont (FontOptions (10.0f, Font::bold));
         subtitle.setColour (Label::textColourId, grey);
         addAndMakeVisible (subtitle);
 
@@ -477,7 +477,7 @@ public:
         g.fillRoundedRectangle (Rectangle<float> (18, 80, 724, 1.5f), 1.0f);
 
         g.setColour (grey);
-        g.setFont (FontOptions ("Arial", 10.0f, Font::bold));
+        g.setFont (FontOptions (10.0f, Font::bold));
         g.drawText ("TRACK / STATE", 34, 93, 190, 18, Justification::left);
         g.drawText ("POSITION", 258, 93, 100, 18, Justification::left);
         g.drawText ("MUTE", 622, 93, 45, 18, Justification::centred);
@@ -487,7 +487,7 @@ public:
         g.drawText ("OVERDUB FEEDBACK", 44, 493, 150, 16, Justification::centred);
         g.drawText ("LOOP LEVEL", 235, 493, 150, 16, Justification::centred);
         g.setColour (mint);
-        g.setFont (FontOptions ("Arial", 10.0f));
+        g.setFont (FontOptions (10.0f));
         g.drawText ("MIDI: Record CC 67   /   Stop CC 65   /   Reverse CC 64",
                     410, 520, 315, 16, Justification::right);
         g.setColour (grey);
